@@ -1,0 +1,54 @@
+# LLM Mafia Game Configuration
+# Copy to game.yaml and customize
+
+# Number of players
+players: 9
+
+# Role distribution
+roles:
+  mafia: 2
+  cop: true      # Set to false to disable
+  doctor: true   # Set to false to disable
+  # Remaining players are villagers
+
+# Models - assign different models to each player slot
+# Players are assigned models in order (cycling if fewer models than players)
+# Examples:
+#   - Single model for all: models: ["deepseek/deepseek-chat"]
+#   - Different models: models: ["anthropic/claude-3.5-sonnet", "openai/gpt-4o", "deepseek/deepseek-chat"]
+#   - Two teams: models: ["anthropic/claude-3.5-sonnet", "openai/gpt-4o"]  # alternates
+models:
+  - "deepseek/deepseek-chat"
+
+# Fallback model if models list is empty
+default_model: "deepseek/deepseek-chat"
+
+# LLM generation settings
+temperature: 0.7
+max_tokens: 512
+
+# Game settings
+max_turns_per_day: 50      # Maximum posts per day before forced vote
+reveal_on_death: false     # Show role when player dies
+mafia_night_chat: true     # Allow mafia to chat at night
+
+# Interactive mode - pause after each day/night for review
+interactive: true
+
+# UI display mode (TUI only)
+#   blind: show only public info (no roles/mafia chat/debug)
+#   observer: show role assignments (current default behavior)
+#   debug: show roles + hidden channels + extra debug info (e.g., priority bids)
+ui_mode: observer
+
+# Auto-save checkpoints (set to enable)
+checkpoint_dir: ./checkpoints
+
+# Transcript output
+output_dir: ./transcripts
+
+# Turn order system (advanced)
+turn_order:
+  decay: 0.8              # Activity score decay per turn
+  rebalance_factor: 0.4   # How strongly to boost quiet players
+  noise: 1.0              # Randomness for tie-breaking

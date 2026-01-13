@@ -1,0 +1,26 @@
+# Environment
+.env
+
+# User config (use default_config.example.yaml as template)
+default_config.yaml
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+
+# Game outputs
+transcripts/
+checkpoints/
