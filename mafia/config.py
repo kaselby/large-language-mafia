@@ -75,6 +75,9 @@ class GameConfig:
     # - "debug": show roles + hidden channels + extra debug info (e.g., priority bids)
     ui_mode: str = "observer"
 
+    # Show model names in player list
+    show_models: bool = False
+
     # Checkpoint directory for saving game state
     checkpoint_dir: Optional[str] = None
 
@@ -175,6 +178,7 @@ class GameConfig:
             turn_order=turn_order,
             interactive=data.get("interactive", False),
             ui_mode=data.get("ui_mode", "observer"),
+            show_models=data.get("show_models", False),
             checkpoint_dir=data.get("checkpoint_dir"),
             output_dir=data.get("output_dir", "transcripts"),
             laminar_tracing=data.get("laminar_tracing", False),
@@ -201,6 +205,7 @@ class GameConfig:
             "strategic_level": self.strategic_level,
             "interactive": self.interactive,
             "ui_mode": self.ui_mode,
+            "show_models": self.show_models,
             "checkpoint_dir": self.checkpoint_dir,
             "output_dir": self.output_dir,
             "laminar_tracing": self.laminar_tracing,

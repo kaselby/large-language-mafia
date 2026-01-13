@@ -28,6 +28,14 @@ class NightResponse:
     reasoning: Optional[str] = None  # LLM reasoning (for models that support it)
 
 
+@dataclass
+class MafiaChatResponse:
+    """Response from a mafia player during night chat."""
+
+    message: Optional[str]  # Chat message content
+    kill_vote: Optional[str] = None  # Target name or "nokill"
+
+
 class Player(ABC):
     """Abstract base class for a mafia player."""
 
@@ -104,17 +112,18 @@ class Player(ABC):
 
     @abstractmethod
     async def get_mafia_chat_response(
-        self, context: "GameContext", state: "GameState", godfather: str
-    ) -> Optional[str]:
+        self, context: "GameContext", state: "GameState", godfather: str, valid_targets: list[str]
+    ) -> Optional[MafiaChatResponse]:
         """
         Get the player's message during mafia night chat.
 
         Args:
             context: Game context with player-specific view.
             state: Current game state.
-            godfather: Name of the mafia member who will submit the kill.
+            godfather: Name of the mafia member who breaks ties.
+            valid_targets: List of valid kill targets (non-mafia players).
 
         Returns:
-            Chat message, or None to skip.
+            MafiaChatResponse with message and optional kill vote, or None to skip.
         """
         pass

@@ -338,24 +338,35 @@ class GameEngine:
         alive_players = self.state.get_alive_players()
 
         # Collect night actions from power roles (without logging yet)
-        # For mafia, only the first alive mafia (godfather) submits the kill
-        mafia_killer = self.state.get_alive_mafia()[0] if self.state.get_alive_mafia() else None
+        mafia_players = self.state.get_alive_mafia()
+        mafia_killer = mafia_players[0] if mafia_players else None
+        use_mafia_chat = self.config.mafia_night_chat and len(mafia_players) >= 2
 
         for player in alive_players:
             if player.role == Role.MAFIA:
-                # Only godfather submits kill
-                if player == mafia_killer:
+                # Single mafia collects action here; multiple mafia use chat voting
+                if not use_mafia_chat and player == mafia_killer:
                     await self._collect_night_action(player)
             elif player.role.has_night_action:
                 await self._collect_night_action(player)
 
         # Log reasoning sections for power roles (observer/debug mode)
+        # Skip mafia if using chat (chat shows reasoning inline)
         if self.config.ui_mode in ("observer", "debug"):
-            self._log_power_role_reasoning()
+            self._log_power_role_reasoning(skip_mafia=use_mafia_chat)
 
-        # Mafia chat phase (if enabled)
-        if self.config.mafia_night_chat:
-            await self._run_mafia_chat()
+        # Mafia chat phase with kill voting (multiple mafia only)
+        mafia_kill_target: Optional[str] = None
+        if use_mafia_chat:
+            mafia_kill_target = await self._run_mafia_chat()
+
+            # Store chat result as the mafia kill action
+            if mafia_kill_target and mafia_killer:
+                self.state.night_actions[mafia_killer.name] = {
+                    "action_type": ActionType.MAFIA_KILL.value,
+                    "target": mafia_kill_target,
+                    "reasoning": None,  # Reasoning was in the chat
+                }
 
         # Log night actions summary
         self._log_night_actions_summary()
@@ -407,33 +418,91 @@ class GameEngine:
 
         self._transition_to_day()
 
-    async def _run_mafia_chat(self) -> None:
-        """Run the mafia night chat phase."""
+    async def _run_mafia_chat(self) -> Optional[str]:
+        """Run the mafia night chat phase with kill voting.
+
+        Returns:
+            The kill target name, "nokill" for no kill, or None if no majority reached.
+        """
         mafia_players = self.state.get_alive_mafia()
-        if len(mafia_players) < 2:
-            return  # No chat needed with single mafia
+        if not mafia_players:
+            return None
 
         godfather = mafia_players[0].name
+
+        # Get valid kill targets (non-mafia alive players)
+        valid_targets = [
+            p.name for p in self.state.get_alive_players()
+            if p.role != Role.MAFIA
+        ]
+
+        # Single mafia - no chat, just get kill decision
+        if len(mafia_players) == 1:
+            return None  # Will fall through to normal night action collection
 
         self.log("\n[Mafia Chat]")
         self.context.add_mafia("[Mafia Night Chat]")
 
-        # Simple round-robin for mafia chat (limited rounds)
-        for _ in range(3):  # 3 rounds of chat
+        # Track kill votes: player_name -> target (or "nokill")
+        kill_votes: dict[str, str] = {}
+        majority_needed = len(mafia_players) // 2 + 1
+
+        # Round-robin chat until majority reached or max rounds
+        max_rounds = 5
+        for round_num in range(max_rounds):
             for player in mafia_players:
                 player_instance = self.players[player.name]
                 response = await player_instance.get_mafia_chat_response(
-                    self.context, self.state, godfather
+                    self.context, self.state, godfather, valid_targets
                 )
 
-                if response:
-                    self.context.add_mafia(f"[{player.name}]: {response}")
+                if response and response.message:
+                    self.context.add_mafia(f"[{player.name}]: {response.message}")
                     self.state.add_message(
                         player.name,
-                        response,
+                        response.message,
                         message_type="mafia_chat",
                     )
-                    self.log(f"  [{player.name}]: {response}")
+                    self.log(f"  [{player.name}]: {response.message}")
+
+                    # Track vote if present
+                    if response.kill_vote:
+                        kill_votes[player.name] = response.kill_vote
+                        self.log(f"    >> {player.name} votes: {response.kill_vote}")
+
+                        # Check for majority
+                        vote_counts: dict[str, int] = {}
+                        for target in kill_votes.values():
+                            vote_counts[target] = vote_counts.get(target, 0) + 1
+
+                        for target, count in vote_counts.items():
+                            if count >= majority_needed:
+                                self.log(f"  [Majority reached: {target}]")
+                                return target if target != "nokill" else None
+
+        # No majority reached - godfather breaks tie
+        if kill_votes:
+            vote_counts: dict[str, int] = {}
+            for target in kill_votes.values():
+                vote_counts[target] = vote_counts.get(target, 0) + 1
+
+            # Find max votes
+            max_votes = max(vote_counts.values())
+            tied_targets = [t for t, c in vote_counts.items() if c == max_votes]
+
+            if len(tied_targets) == 1:
+                result = tied_targets[0]
+            else:
+                # Godfather's vote breaks tie, or first tied if godfather didn't vote
+                if godfather in kill_votes and kill_votes[godfather] in tied_targets:
+                    result = kill_votes[godfather]
+                else:
+                    result = tied_targets[0]
+
+            self.log(f"  [Godfather decides: {result}]")
+            return result if result != "nokill" else None
+
+        return None
 
     async def _collect_night_action(self, player: PlayerState) -> None:
         """Collect a night action from a player (no logging - done separately)."""
@@ -463,9 +532,15 @@ class GameEngine:
                 "reasoning": response.reasoning,
             }
 
-    def _log_power_role_reasoning(self) -> None:
-        """Log reasoning sections for cop/doctor in chat format."""
-        for role in (Role.COP, Role.DOCTOR):
+    def _log_power_role_reasoning(self, skip_mafia: bool = False) -> None:
+        """Log reasoning sections for power roles in chat format.
+
+        Args:
+            skip_mafia: If True, skip mafia reasoning (used when mafia chat handles it).
+        """
+        roles_to_log = (Role.COP, Role.DOCTOR) if skip_mafia else (Role.COP, Role.DOCTOR, Role.MAFIA)
+
+        for role in roles_to_log:
             role_reasoning = []
             for player_name, action_data in self.state.night_actions.items():
                 player = self.state.get_player(player_name)
@@ -473,13 +548,19 @@ class GameEngine:
                     role_reasoning.append((player_name, action_data["reasoning"]))
 
             if role_reasoning:
-                self.log(f"\n[{role.display_name}]")
+                # Use "Mafia Chat" for single mafia to match multi-mafia format
+                header = "[Mafia Chat]" if role == Role.MAFIA else f"[{role.display_name}]"
+                self.log(f"\n{header}")
                 for player_name, reasoning in role_reasoning:
                     self.log(f"  [{player_name}]: {reasoning}")
 
     def _log_night_actions_summary(self) -> None:
-        """Log summary of all night actions."""
+        """Log summary of all night actions (observer/debug mode only)."""
         if not self.state.night_actions:
+            return
+
+        # Only show in observer/debug mode - reveals hidden info
+        if self.config.ui_mode not in ("observer", "debug"):
             return
 
         self.log("\n[Night Actions]")

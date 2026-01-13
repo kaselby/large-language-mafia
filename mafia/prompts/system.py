@@ -99,7 +99,7 @@ Reply with ONLY a number."""
 MAFIA_CHAT_PROMPT_HIGH = """Night {night_number}. Coordinate the kill.
 
 Alive town: {town_players}
-{godfather} submits.
+{godfather} breaks ties.
 
 Consider:
 - Who is reading your team correctly? Prioritize them.
@@ -108,7 +108,10 @@ Consider:
 - Who becomes "confirmed town" if they die here? Avoid creating martyrs.
 - Sometimes the obvious kill is correct. Don't WIFOM yourselves.
 
-Keep it brief."""
+To vote for a kill target: **KILL: PlayerName**
+To vote for no kill: **NOKILL**
+
+Chat ends when majority is reached. Keep it brief."""
 
 
 PRIORITY_PROMPT = """Rate how urgently you want to speak (0-10).
@@ -130,14 +133,17 @@ Reply with ONLY the player name. No other text."""
 MAFIA_CHAT_PROMPT = """It is night. Discuss with your mafia partner(s) who to kill.
 
 Alive town players: {town_players}
-Godfather (submits kill): {godfather}
+Godfather breaks ties: {godfather}
 
 Consider:
 - Who is most dangerous to you (cop, good reads)?
 - Who is easy to kill without raising suspicion?
 - Who would your partner(s) be suspected for?
 
-Keep your message brief. This is just coordination."""
+To vote for a kill target: **KILL: PlayerName**
+To vote for no kill: **NOKILL**
+
+Chat ends when majority is reached. Keep your message brief."""
 
 
 def get_system_prompt(

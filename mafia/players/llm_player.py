@@ -15,7 +15,7 @@ from ..prompts.system import (
     get_priority_prompt,
     get_system_prompt,
 )
-from .base import DayResponse, NightResponse, Player
+from .base import DayResponse, MafiaChatResponse, NightResponse, Player
 
 
 class LLMPlayer(Player):
@@ -350,23 +350,40 @@ class LLMPlayer(Player):
 
         return None
 
+    def _extract_kill_vote(self, message: str, valid_targets: list[str]) -> Optional[str]:
+        """Extract a kill vote from a mafia chat message.
+
+        Returns:
+            Target player name if voting to kill
+            "nokill" if voting for no kill
+            None if no vote found
+        """
+        for line in message.splitlines():
+            # Check for nokill
+            if re.match(r"^\s*(?:\*\*)?NOKILL(?:\*\*)?\s*$", line, re.IGNORECASE):
+                return "nokill"
+
+            # Check for kill vote
+            m = re.match(r"^\s*(?:\*\*)?KILL:\s*([A-Za-z_]\w*)(?:\*\*)?\s*$", line, re.IGNORECASE)
+            if m:
+                target = m.group(1)
+                # Validate target
+                for valid_name in valid_targets:
+                    if valid_name.lower() == target.lower():
+                        return valid_name
+        return None
+
     async def get_mafia_chat_response(
-        self, context: GameContext, state: GameState, godfather: str
-    ) -> Optional[str]:
+        self, context: GameContext, state: GameState, godfather: str, valid_targets: list[str]
+    ) -> Optional[MafiaChatResponse]:
         """Get mafia chat response from the LLM."""
         if self.role != Role.MAFIA:
             return None
 
         game_context = self._render_context(context)
 
-        # Get town players for context
-        town_players = [
-            p.name for p in state.get_alive_players()
-            if p.role != Role.MAFIA
-        ]
-
         prompt = get_mafia_chat_prompt(
-            town_players,
+            valid_targets,
             godfather,
             night_number=state.day_number,
             strategic_level=self.strategic_level,
@@ -378,4 +395,10 @@ class LLMPlayer(Player):
         ]
 
         response = await self._complete(messages, max_tokens=self.max_tokens)
-        return response.content if response.content.strip() else None
+        content = response.content.strip() if response.content else ""
+
+        if not content:
+            return None
+
+        kill_vote = self._extract_kill_vote(content, valid_targets)
+        return MafiaChatResponse(message=content, kill_vote=kill_vote)

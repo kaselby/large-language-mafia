@@ -405,7 +405,7 @@ class MafiaGameApp(MafiaApp):
         output_dir: Optional[Path] = None,
         resume_path: Optional[Path] = None,
     ):
-        super().__init__()
+        super().__init__(show_models=config.show_models)
         self.config = config
         self.output_dir = output_dir
         self.resume_path = resume_path

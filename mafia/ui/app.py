@@ -64,9 +64,10 @@ class CostTracker(Static):
 class PlayerList(Static):
     """Widget showing player status."""
 
-    def __init__(self, **kwargs):
+    def __init__(self, show_models: bool = False, **kwargs):
         super().__init__(**kwargs)
         self._game_state: GameState | None = None
+        self._show_models = show_models
 
     def update_state(self, state: GameState) -> None:
         """Update with new game state."""
@@ -75,12 +76,16 @@ class PlayerList(Static):
 
     def render(self) -> Panel:
         """Render the player list."""
+        from ..llm.pricing import get_model_display_name
+
         if not self._game_state:
             return Panel("Waiting for game...", title="Players")
 
         table = Table(show_header=False, box=None, padding=(0, 1))
         table.add_column("Status", width=2)
         table.add_column("Name")
+        if self._show_models:
+            table.add_column("Model", style="dim")
         table.add_column("Votes", justify="right")
 
         # Count votes
@@ -102,7 +107,11 @@ class PlayerList(Static):
             votes = vote_counts.get(player.name, 0)
             vote_str = str(votes) if votes > 0 else ""
 
-            table.add_row(status, name, vote_str)
+            if self._show_models:
+                model_name = get_model_display_name(player.model)
+                table.add_row(status, name, model_name, vote_str)
+            else:
+                table.add_row(status, name, vote_str)
 
         # Phase info
         phase_text = f"{self._game_state.phase.value.upper()} {self._game_state.day_number}"
@@ -121,27 +130,29 @@ class VoteTable(Static):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self._game_state: GameState | None = None
+        self._votes: dict[str, str] = {}
+        self._is_day: bool = True
 
     def update_state(self, state: GameState) -> None:
         """Update with new game state."""
-        self._game_state = state
+        self._votes = dict(state.votes)  # Snapshot to avoid timing issues
+        self._is_day = state.phase == Phase.DAY
         self.refresh()
 
     def render(self) -> Panel:
         """Render the vote table."""
-        if not self._game_state or not self._game_state.votes:
+        if not self._votes:
             return Panel("No votes yet", title="Votes")
 
-        table = Table(show_header=True, box=None, padding=(0, 1))
+        table = Table(show_header=False, box=None, padding=(0, 1))
         table.add_column("Voter")
-        table.add_column("→")
+        table.add_column("", width=3, justify="center")
         table.add_column("Target")
 
-        for voter, target in sorted(self._game_state.votes.items()):
+        for voter, target in sorted(self._votes.items()):
             table.add_row(voter, "→", target)
 
-        title = "Votes" if self._game_state.phase == Phase.DAY else "Final Votes"
+        title = "Votes" if self._is_day else "Final Votes"
         return Panel(table, title=title)
 
 
@@ -175,7 +186,7 @@ class MafiaApp(App):
     }
 
     #vote-table {
-        height: auto;
+        height: 1fr;
     }
 
     #cost-tracker {
@@ -202,7 +213,7 @@ class MafiaApp(App):
         Binding("end", "scroll_end", "End", show=False),
     ]
 
-    def __init__(self, **kwargs):
+    def __init__(self, show_models: bool = False, **kwargs):
         super().__init__(**kwargs)
         self._game_state: GameState | None = None
         self._auto_scroll = True
@@ -210,6 +221,7 @@ class MafiaApp(App):
         self._pause_event = threading.Event()
         self._pause_event.set()  # Start unpaused
         self._quit_event = threading.Event()
+        self._show_models = show_models
 
     def compose(self) -> ComposeResult:
         """Compose the UI."""
@@ -218,7 +230,7 @@ class MafiaApp(App):
             with Vertical(id="log-container"):
                 yield RichLog(id="game-log", highlight=True, markup=True, wrap=True)
             with Vertical(id="sidebar"):
-                yield PlayerList(id="player-list")
+                yield PlayerList(id="player-list", show_models=self._show_models)
                 yield VoteTable(id="vote-table")
                 yield CostTracker(id="cost-tracker")
         yield Footer()

@@ -58,6 +58,53 @@ MODEL_PRICING: dict[str, ModelPricing] = {
 # Default fallback pricing (conservative estimate)
 DEFAULT_PRICING = ModelPricing(1.00, 5.00)
 
+# Display names for models (friendly names for UI)
+MODEL_DISPLAY_NAMES: dict[str, str] = {
+    # Anthropic
+    "anthropic/claude-opus-4.5": "Claude Opus 4.5",
+    "anthropic/claude-sonnet-4.5": "Claude Sonnet 4.5",
+    "anthropic/claude-sonnet-4": "Claude Sonnet 4",
+    "anthropic/claude-3.5-sonnet": "Claude Sonnet 3.5",
+    "anthropic/claude-3-5-sonnet": "Claude Sonnet 3.5",
+    "anthropic/claude-haiku-4.5": "Claude Haiku 4.5",
+    "anthropic/claude-3-haiku": "Claude Haiku 3",
+
+    # OpenAI
+    "openai/gpt-5.2": "GPT-5.2",
+    "openai/gpt-5": "GPT-5",
+    "openai/gpt-4o": "GPT-4o",
+    "openai/gpt-4o-mini": "GPT-4o Mini",
+    "openai/gpt-4-turbo": "GPT-4 Turbo",
+
+    # Google
+    "google/gemini-2.5-pro": "Gemini 2.5 Pro",
+    "google/gemini-2.5-pro-preview": "Gemini 2.5 Pro",
+    "google/gemini-2.5-flash": "Gemini 2.5 Flash",
+    "google/gemini-2.5-flash-preview": "Gemini 2.5 Flash",
+    "google/gemini-2.5-flash-lite": "Gemini 2.5 Flash Lite",
+    "google/gemini-2.5-flash-lite-preview": "Gemini 2.5 Flash Lite",
+    "google/gemini-3-flash-preview": "Gemini 3 Flash",
+    "google/gemini-pro-1.5": "Gemini Pro 1.5",
+    "google/gemini-flash-1.5": "Gemini Flash 1.5",
+
+    # DeepSeek
+    "deepseek/deepseek-chat": "DeepSeek Chat",
+    "deepseek/deepseek-v3": "DeepSeek V3",
+    "deepseek/deepseek-r1": "DeepSeek R1",
+
+    # Moonshot (Kimi)
+    "moonshotai/kimi-k2": "Kimi K2",
+    "moonshot/kimi-k2": "Kimi K2",
+
+    # Meta Llama
+    "meta-llama/llama-3.3-70b-instruct": "Llama 3.3 70B",
+    "meta-llama/llama-3.1-405b-instruct": "Llama 3.1 405B",
+
+    # Mistral
+    "mistralai/mistral-large": "Mistral Large",
+    "mistralai/mistral-medium": "Mistral Medium",
+}
+
 
 def get_pricing(model: str) -> ModelPricing:
     """Get pricing for a model, with fallback to default."""
@@ -95,3 +142,18 @@ def format_cost(cost: float) -> str:
         return f"${cost:.3f}"
     else:
         return f"${cost:.2f}"
+
+
+def get_model_display_name(model: str) -> str:
+    """Get a friendly display name for a model."""
+    # Try exact match
+    if model in MODEL_DISPLAY_NAMES:
+        return MODEL_DISPLAY_NAMES[model]
+
+    # Try without version suffixes (e.g., ":beta", ":free")
+    base_model = model.split(":")[0]
+    if base_model in MODEL_DISPLAY_NAMES:
+        return MODEL_DISPLAY_NAMES[base_model]
+
+    # Unknown model - return as-is
+    return model
