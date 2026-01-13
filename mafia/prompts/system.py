@@ -11,11 +11,7 @@ BASE_SYSTEM_PROMPT = """You are playing a game of Mafia. This is a social deduct
 - Mafia wins if they equal or outnumber the Town players.
 {flip_info}
 {setup_info}
-## Speaking Order
-Each turn, all players simultaneously indicate how urgently they want to speak (0-10).
-Higher urgency generally means speaking sooner, but there's random noise to break ties,
-and players who have spoken a lot recently will have their effective priority reduced.
-You won't always get to speak every turn.
+{speaking_order}
 
 ## Your Character
 You are {player_name}.
@@ -58,6 +54,34 @@ MAFIA_PARTNER_INFO = """
 You are Mafia. Your partner(s): {partners}
 During night chat, coordinate with your team on who to kill.
 During the day, avoid being too defensive of each other - it's suspicious."""
+
+# --- Speaking order explanations per priority strategy ---
+
+SPEAKING_ORDER_LLM = """## Speaking Order
+Each turn, all players simultaneously indicate how urgently they want to speak (0-10).
+Higher urgency generally means speaking sooner, but there's random noise to break ties,
+and players who have spoken a lot recently will have their effective priority reduced.
+You won't always get to speak every turn."""
+
+SPEAKING_ORDER_TRIGGER = """## Speaking Order
+You have a persistent speaking priority (0-10) that determines when you get to speak.
+When you respond, you can update your priority for the next turn (0-10).
+You can also update your priority when voted or mentioned so that you can respond.
+Higher priority means you're more likely to speak sooner. 
+Players who have spoken a lot recently have their priority reduced."""
+
+SPEAKING_ORDER_HEURISTIC = """## Speaking Order
+Speaking order is determined by game events and engagement.
+Receiving votes or being mentioned by other players increases your priority.
+Being quiet for a while gradually increases your priority.
+When you respond, you can set your priority for the next turn (0-10).
+Players who have spoken a lot recently have their priority reduced."""
+
+SPEAKING_ORDER_BY_STRATEGY = {
+    "llm": SPEAKING_ORDER_LLM,
+    "trigger": SPEAKING_ORDER_TRIGGER,
+    "heuristic": SPEAKING_ORDER_HEURISTIC,
+}
 
 # --- Competitive framing (medium+ strategic level) ---
 
@@ -154,6 +178,7 @@ def get_system_prompt(
     reveal_on_death: bool = False,
     open_setup: bool = True,
     role_counts: dict[str, int] | None = None,
+    priority_strategy: str = "llm",
 ) -> str:
     """
     Generate the system prompt for a player.
@@ -169,6 +194,7 @@ def get_system_prompt(
         reveal_on_death: Whether player alignments are revealed when they die.
         open_setup: Whether the role distribution is known to players.
         role_counts: Role distribution (required if open_setup is True).
+        priority_strategy: Priority strategy name ("llm", "trigger", "heuristic").
 
     Returns:
         The complete system prompt.
@@ -203,6 +229,9 @@ def get_system_prompt(
                 blurb = ROLE_BLURBS.get(role_name, "")
                 setup_info += f"- {count}x {role_name.title()}: {blurb}\n"
 
+    # Get speaking order explanation for the priority strategy
+    speaking_order = SPEAKING_ORDER_BY_STRATEGY.get(priority_strategy, SPEAKING_ORDER_LLM)
+
     return BASE_SYSTEM_PROMPT.format(
         player_name=player_name,
         role_description=role_description,
@@ -210,6 +239,7 @@ def get_system_prompt(
         competitive_framing=competitive_framing,
         flip_info=flip_info,
         setup_info=setup_info,
+        speaking_order=speaking_order,
     )
 
 

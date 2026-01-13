@@ -47,8 +47,14 @@ checkpoint_dir: ./checkpoints
 # Transcript output
 output_dir: ./transcripts
 
-# Turn order system (advanced)
+# Turn order / priority system (advanced)
 turn_order:
+  # Strategy for selecting next speaker:
+  #   llm: Query all players every turn (most intelligent, expensive)
+  #   trigger: Persistent priorities, re-query on mentions/votes (moderate cost)
+  #   heuristic: Attention-based scoring, query top K only (cheapest)
+  strategy: llm
   decay: 0.8              # Activity score decay per turn
   rebalance_factor: 0.4   # How strongly to boost quiet players
   noise: 1.0              # Randomness for tie-breaking
+  refresh_interval: 5     # (trigger) Re-query after N turns of silence

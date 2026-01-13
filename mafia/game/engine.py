@@ -257,6 +257,9 @@ class GameEngine:
         self.state.turns_this_day = 0
         self.state.max_turns_per_day = self.config.get_max_turns_for_day(self.state.day_number)
 
+        # Notify priority strategy of day start
+        self._priority_strategy.on_day_start(self.state)
+
         alive_players = self.state.get_alive_players()
 
         while self.state.turns_this_day < self.state.max_turns_per_day:
@@ -270,7 +273,11 @@ class GameEngine:
 
             # Get the player's response
             player_instance = self.players[speaker.name]
-            response = await player_instance.get_day_response(self.context, self.state)
+            response = await player_instance.get_day_response(
+                self.context,
+                self.state,
+                use_structured_output=self._priority_strategy.needs_structured_output,
+            )
 
             # Note: Activity score is updated by the priority strategy in _select_next_speaker
 
@@ -278,6 +285,14 @@ class GameEngine:
             self.context.add_day(f"[{speaker.name}]: {response.message}")
             self.state.add_message(speaker.name, response.message)
             self.log(f"\n[{speaker.name}]: {response.message}")
+
+            # Notify strategy that player spoke
+            self._priority_strategy.on_player_spoke(
+                speaker.name,
+                response.message,
+                response.next_priority,
+                self.state,
+            )
 
             # Process vote if included
             if response.vote:

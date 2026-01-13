@@ -1,7 +1,8 @@
 """LLM-backed player implementation."""
 
+import json
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from ..game.actions import ActionType
 from ..game.context import GameContext
@@ -16,6 +17,7 @@ from ..prompts.system import (
     get_system_prompt,
 )
 from .base import DayResponse, MafiaChatResponse, NightResponse, Player
+from .schemas import DayResponseOutput
 
 
 class LLMPlayer(Player):
@@ -31,6 +33,7 @@ class LLMPlayer(Player):
         reveal_on_death: bool = False,
         open_setup: bool = True,
         role_counts: dict[str, int] | None = None,
+        priority_strategy: str = "llm",
     ):
         """
         Initialize an LLM player.
@@ -44,6 +47,7 @@ class LLMPlayer(Player):
             reveal_on_death: Whether player alignments are revealed on death.
             open_setup: Whether players know the role distribution.
             role_counts: Role distribution (for open setup).
+            priority_strategy: Priority strategy name ("llm", "trigger", "heuristic").
         """
         super().__init__()
         self.llm = llm
@@ -54,6 +58,7 @@ class LLMPlayer(Player):
         self.reveal_on_death = reveal_on_death
         self.open_setup = open_setup
         self.role_counts = role_counts
+        self.priority_strategy = priority_strategy
 
         # Token tracking
         self.total_input_tokens = 0
@@ -74,6 +79,7 @@ class LLMPlayer(Player):
             reveal_on_death=self.reveal_on_death,
             open_setup=self.open_setup,
             role_counts=self.role_counts,
+            priority_strategy=self.priority_strategy,
         )
 
     def _render_context(self, context: GameContext) -> str:
@@ -123,8 +129,16 @@ class LLMPlayer(Player):
         self,
         messages: list[dict[str, str]],
         max_tokens: Optional[int] = None,
+        response_format: Optional[dict[str, Any]] = None,
     ) -> LLMResponse:
         """Make an LLM completion and track tokens.
+
+        Args:
+            messages: Message history.
+            max_tokens: Override default max tokens.
+            response_format: Optional JSON schema for structured output.
+                           Format: {"type": "json_schema", "json_schema": {...}}
+                           Only used if the model/provider supports it.
 
         Returns the full LLMResponse so callers can access reasoning if available.
         """
@@ -133,6 +147,7 @@ class LLMPlayer(Player):
             model=self.model,
             temperature=self.temperature,
             max_tokens=max_tokens or self.max_tokens,
+            response_format=response_format,
         )
 
         if response.input_tokens:
@@ -200,6 +215,59 @@ class LLMPlayer(Player):
             pass
         return None
 
+    def _looks_like_json(self, response: str) -> bool:
+        """Check if response appears to be an attempted JSON response.
+
+        Used to distinguish between:
+        - Attempted JSON that's malformed (should retry)
+        - Intentional plain text response (should accept as-is)
+
+        Args:
+            response: Raw response string from LLM.
+
+        Returns:
+            True if it looks like the model tried to output JSON.
+        """
+        content = response.strip()
+        # Check for JSON object start or markdown code block
+        return content.startswith("{") or content.startswith("```")
+
+    def _parse_structured_response(
+        self, response: str
+    ) -> Optional[DayResponseOutput]:
+        """Parse and validate a structured JSON response.
+
+        Attempts to parse JSON from the response and validate it against
+        the DayResponseOutput schema. Handles common issues like markdown
+        code blocks around JSON.
+
+        Args:
+            response: Raw response string from LLM.
+
+        Returns:
+            Validated DayResponseOutput if successful, None otherwise.
+        """
+        content = response.strip()
+
+        # Strip markdown code blocks if present
+        if content.startswith("```"):
+            # Remove opening fence (with optional language tag)
+            first_newline = content.find("\n")
+            if first_newline != -1:
+                content = content[first_newline + 1:]
+            # Remove closing fence
+            if content.endswith("```"):
+                content = content[:-3].rstrip()
+
+        try:
+            data = json.loads(content)
+            # Ensure message field exists (required)
+            if "message" not in data:
+                return None
+            return DayResponseOutput.model_validate(data)
+        except (json.JSONDecodeError, ValueError):
+            return None
+
     def _make_target_parser(self, valid_targets: list[str]):
         """Create a target parser for the given valid targets."""
         def parser(response: str) -> Optional[str]:
@@ -238,9 +306,18 @@ class LLMPlayer(Player):
         return result if result is not None else 0.0
 
     async def get_day_response(
-        self, context: GameContext, state: GameState
+        self,
+        context: GameContext,
+        state: GameState,
+        use_structured_output: bool = False,
     ) -> DayResponse:
-        """Get day phase response from the LLM."""
+        """Get day phase response from the LLM.
+
+        Args:
+            context: Game context with player-specific view.
+            state: Current game state.
+            use_structured_output: If True, request JSON output with next_priority.
+        """
         game_context = self._render_context(context)
         current_state = self._current_state_section(state)
 
@@ -255,17 +332,90 @@ class LLMPlayer(Player):
         if self.strategic_level == "high" and state.day_number == 1:
             turn_prompt += "\n\nD1: No flips yet. Reads come from pressure, reactions, and positioning."
 
+        # Add structured output instructions if needed
+        if use_structured_output:
+            turn_prompt += """
+
+If you want to update your speaking priority, respond with JSON:
+{
+  "message": "your message (sent to other players, include your vote here)",
+  "next_priority": 0-10 (your urgency to speak next turn)
+}
+
+Otherwise, respond normally with just your message."""
+
         messages = [
             {"role": "system", "content": self._get_system_prompt()},
             {"role": "user", "content": f"{game_context}\n\n{current_state}\n\n{turn_prompt}"},
         ]
 
+        if use_structured_output:
+            return await self._get_day_response_structured(messages, state)
+        else:
+            return await self._get_day_response_plain(messages, state)
+
+    async def _get_day_response_plain(
+        self, messages: list[dict[str, str]], state: GameState
+    ) -> DayResponse:
+        """Get day response without structured output."""
+        response = await self._complete(messages)
+        vote = self._extract_vote(response.content, state)
+        return DayResponse(message=response.content, vote=vote)
+
+    async def _get_day_response_structured(
+        self, messages: list[dict[str, str]], state: GameState, max_retries: int = 2
+    ) -> DayResponse:
+        """Get day response with optional structured JSON output.
+
+        The model can either:
+        - Return JSON with message + next_priority (to update speaking priority)
+        - Return plain text (no priority update, treated as normal response)
+
+        Only retries if the response looks like attempted JSON that's malformed.
+        Plain text responses are accepted immediately.
+
+        Args:
+            messages: Message history for the LLM.
+            state: Current game state (for vote validation).
+            max_retries: Number of retry attempts for malformed JSON.
+
+        Returns:
+            DayResponse with message, vote, and optionally next_priority.
+        """
+        retry_prompt = (
+            "Your JSON was malformed. Please respond with valid JSON:\n"
+            '{"message": "your message", "next_priority": 0-10}\n'
+            "Or respond with plain text if you don't want to update your priority."
+        )
+
         response = await self._complete(messages)
 
-        # Extract vote if present
-        vote = self._extract_vote(response.content, state)
+        for attempt in range(max_retries):
+            parsed = self._parse_structured_response(response.content)
 
-        return DayResponse(message=response.content, vote=vote)
+            if parsed is not None:
+                # Successfully parsed JSON - extract vote from message
+                vote = self._extract_vote(parsed.message, state)
+                return DayResponse(
+                    message=parsed.message,
+                    vote=vote,
+                    next_priority=parsed.next_priority,
+                )
+
+            # Parsing failed - check if it looks like attempted JSON
+            if not self._looks_like_json(response.content):
+                # Plain text response - accept as-is, no priority update
+                break
+
+            # Looks like malformed JSON - retry if we have attempts left
+            if attempt < max_retries - 1:
+                messages.append({"role": "assistant", "content": response.content})
+                messages.append({"role": "user", "content": retry_prompt})
+                response = await self._complete(messages)
+
+        # Either plain text or exhausted retries - use raw response
+        vote = self._extract_vote(response.content, state)
+        return DayResponse(message=response.content, vote=vote, next_priority=None)
 
     def _extract_vote(self, message: str, state: GameState) -> Optional[str]:
         """Extract a vote or unvote from a message if present.

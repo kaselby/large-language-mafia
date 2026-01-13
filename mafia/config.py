@@ -22,6 +22,9 @@ class TurnOrderConfig:
     min_modifier: float = 0.2  # Floor for activity modifier
     max_modifier: float = 2.0  # Ceiling for activity modifier
 
+    # Trigger strategy: re-query after N turns of silence
+    refresh_interval: int = 5
+
 
 @dataclass
 class GameConfig:

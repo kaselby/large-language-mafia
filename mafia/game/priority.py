@@ -11,27 +11,16 @@ Strategies:
 """
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from enum import Enum
 from typing import TYPE_CHECKING, Optional
+import asyncio
 import random
+import re
 
 if TYPE_CHECKING:
     from .context import GameContext
     from .state import GameState, PlayerState
     from ..players.base import Player
     from ..config import TurnOrderConfig
-
-
-class PriorityEvent(Enum):
-    """Events that can trigger priority updates."""
-    DAY_START = "day_start"
-    PLAYER_SPOKE = "player_spoke"
-    PLAYER_VOTED = "player_voted"
-    PLAYER_MENTIONED = "player_mentioned"
-    PLAYER_ACCUSED = "player_accused"
-    VOTE_RECEIVED = "vote_received"
-    TURN_PASSED = "turn_passed"
 
 
 class PriorityStrategy(ABC):
@@ -62,29 +51,45 @@ class PriorityStrategy(ABC):
         """
         pass
 
-    def on_event(
+    def on_player_spoke(
         self,
-        event: PriorityEvent,
-        player_name: str,
+        speaker: str,
+        message: str,
+        next_priority: Optional[float],
         state: "GameState",
-        **kwargs,
     ) -> None:
         """
-        Handle a game event that might affect priorities.
+        Called after a player speaks.
 
-        Override in subclasses that track persistent state.
+        Strategies can override to update internal state based on:
+        - The speaker's next_priority (if using structured output)
+        - Mentions of other players in the message
+        - Votes cast in the message
+        - etc.
 
         Args:
-            event: The type of event.
-            player_name: The player involved in the event.
-            state: Current game state.
-            **kwargs: Event-specific data.
+            speaker: Name of the player who spoke.
+            message: The message content.
+            next_priority: The speaker's priority for next turn (if provided).
+            state: Current game state (includes current votes, etc.).
         """
         pass
 
     def on_day_start(self, state: "GameState") -> None:
         """Called at the start of each day phase. Override to reset/initialize state."""
         pass
+
+    @property
+    def needs_structured_output(self) -> bool:
+        """Whether this strategy needs structured output with next_priority.
+
+        Strategies that use piggybacked priority from day responses should
+        return True. The LLMPlayer will then use structured output to get
+        the priority along with the message.
+
+        Default is False (no structured output needed).
+        """
+        return False
 
     def _apply_activity_modifier(
         self,
@@ -169,18 +174,85 @@ class LLMPriorityStrategy(PriorityStrategy):
 
 class TriggerBasedStrategy(PriorityStrategy):
     """
-    Maintain persistent priorities that update on game events.
+    Maintain persistent priorities that update when players speak.
 
-    Priority updates occur when:
-    - Player speaks (they set their next priority)
-    - Player is voted (defensive urgency)
-    - Player is mentioned (conversational relevance)
-    - N turns pass without speaking (periodic refresh)
+    Uses next_priority from structured output to track each player's
+    desired speaking urgency. Re-queries players when they're mentioned
+    or voted, allowing them to respond to attention.
 
     This dramatically reduces API calls while maintaining some intelligence.
-
-    TODO: Full implementation pending.
     """
+
+    def __init__(self, config: "TurnOrderConfig"):
+        super().__init__(config)
+        # Persistent priorities per player (name -> priority 0-10)
+        self._priorities: dict[str, float] = {}
+        # Players that need to be re-queried before next selection
+        self._pending_requery: set[str] = set()
+        # Track votes from last turn to detect new votes
+        self._last_votes: dict[str, str] = {}
+        # Track turns since each player spoke (for refresh interval)
+        self._turns_since_spoke: dict[str, int] = {}
+        # Whether we've initialized priorities this day
+        self._initialized: bool = False
+
+    @property
+    def needs_structured_output(self) -> bool:
+        """Trigger strategy needs next_priority piggybacked on responses."""
+        return True
+
+    def on_day_start(self, state: "GameState") -> None:
+        """Reset state for new day - priorities will be queried on first selection."""
+        self._priorities.clear()
+        self._pending_requery.clear()
+        self._last_votes.clear()
+        self._turns_since_spoke.clear()
+        self._initialized = False
+
+    def on_player_spoke(
+        self,
+        speaker: str,
+        message: str,
+        next_priority: Optional[float],
+        state: "GameState",
+    ) -> None:
+        """Update priorities based on speaker's message.
+
+        - Updates speaker's priority from next_priority (if provided)
+        - Resets speaker's silence counter
+        - Detects mentions of other players -> queues them for re-query
+        - Detects new votes -> queues vote targets for re-query
+        """
+        # Update speaker's priority if they provided one
+        if next_priority is not None:
+            self._priorities[speaker] = max(0, min(10, next_priority))
+
+        # Reset speaker's silence counter
+        self._turns_since_spoke[speaker] = 0
+
+        # Detect mentions of other players in the message
+        alive_names = state.get_alive_player_names()
+        for name in alive_names:
+            if name != speaker and self._is_mentioned(name, message):
+                self._pending_requery.add(name)
+
+        # Detect new votes - queue vote targets for re-query
+        current_votes = dict(state.votes)
+        for voter, target in current_votes.items():
+            if voter == speaker:
+                # Speaker just voted - check if this is new or changed
+                old_target = self._last_votes.get(voter)
+                if target != old_target and target in alive_names:
+                    self._pending_requery.add(target)
+
+        # Update vote tracking
+        self._last_votes = current_votes
+
+    def _is_mentioned(self, player_name: str, message: str) -> bool:
+        """Check if a player is mentioned in a message."""
+        # Word boundary match for the player name (case-insensitive)
+        pattern = rf'\b{re.escape(player_name)}\b'
+        return bool(re.search(pattern, message, re.IGNORECASE))
 
     async def select_next_speaker(
         self,
@@ -189,25 +261,200 @@ class TriggerBasedStrategy(PriorityStrategy):
         players: dict[str, "Player"],
         alive_players: list["PlayerState"],
     ) -> Optional["PlayerState"]:
-        raise NotImplementedError(
-            "TriggerBasedStrategy is not yet implemented. Use 'llm' strategy for now."
-        )
+        """Select next speaker based on cached priorities.
+
+        On first call of the day, queries all players for initial priorities.
+        On subsequent calls, only re-queries players with pending triggers
+        or those who have been silent for REFRESH_INTERVAL turns.
+        """
+        # Decay activity scores
+        self._decay_activity_scores(alive_players)
+
+        alive_names = {p.name for p in alive_players}
+
+        # Initialize priorities on first call of the day
+        if not self._initialized:
+            await self._initialize_priorities(context, state, players, alive_players)
+            self._initialized = True
+        else:
+            # Increment silence counters and check for refresh
+            for name in alive_names:
+                self._turns_since_spoke[name] = self._turns_since_spoke.get(name, 0) + 1
+                if self._turns_since_spoke[name] >= self.config.refresh_interval:
+                    self._pending_requery.add(name)
+                    self._turns_since_spoke[name] = 0  # Reset after queuing
+
+            # Re-query players with pending triggers
+            await self._requery_triggered_players(context, state, players, alive_names)
+
+        # Calculate effective priorities with activity modifier
+        priorities: dict[str, float] = {}
+        for player_state in alive_players:
+            name = player_state.name
+            raw_priority = self._priorities.get(name, 5.0)  # Default to middle priority
+            effective = self._apply_activity_modifier(
+                raw_priority,
+                player_state.activity_score,
+                len(alive_players),
+            )
+            priorities[name] = effective
+
+        # Select highest priority
+        if not priorities or all(p == 0 for p in priorities.values()):
+            return None
+
+        speaker_name = max(priorities, key=lambda n: priorities[n])
+        speaker = state.get_player(speaker_name)
+
+        # Update activity score
+        self._update_speaker_activity(speaker)
+
+        return speaker
+
+    async def _initialize_priorities(
+        self,
+        context: "GameContext",
+        state: "GameState",
+        players: dict[str, "Player"],
+        alive_players: list["PlayerState"],
+    ) -> None:
+        """Query all alive players for their initial priorities."""
+        async def get_priority(player_state: "PlayerState") -> tuple[str, float]:
+            player = players[player_state.name]
+            raw = await player.get_speaking_priority(context, state)
+            return player_state.name, max(0, min(10, raw))
+
+        priority_tasks = [get_priority(p) for p in alive_players]
+        results = await asyncio.gather(*priority_tasks)
+
+        for name, priority in results:
+            self._priorities[name] = priority
+
+    async def _requery_triggered_players(
+        self,
+        context: "GameContext",
+        state: "GameState",
+        players: dict[str, "Player"],
+        alive_names: set[str],
+    ) -> None:
+        """Re-query players that have pending triggers."""
+        # Only re-query alive players
+        to_requery = self._pending_requery & alive_names
+        self._pending_requery.clear()
+
+        if not to_requery:
+            return
+
+        async def get_priority(name: str) -> tuple[str, float]:
+            player = players[name]
+            raw = await player.get_speaking_priority(context, state)
+            return name, max(0, min(10, raw))
+
+        priority_tasks = [get_priority(name) for name in to_requery]
+        results = await asyncio.gather(*priority_tasks)
+
+        for name, priority in results:
+            self._priorities[name] = priority
 
 
 class HeuristicStrategy(PriorityStrategy):
     """
-    Purely deterministic priority based on game state.
+    Attention-based priority with minimal LLM calls.
 
-    No LLM calls at all - priority is calculated from:
-    - Votes received (defensive urgency)
-    - Mentions in recent messages
-    - Time since last spoke
-    - Random factor for variety
+    Uses deterministic attention scores based on game events, then queries
+    only the top K players for their actual priority. This provides a good
+    balance between intelligence and cost.
 
-    This is free but less intelligent.
+    Attention score = base_priority + vote_boost + mention_boost + silence_pressure
 
-    TODO: Full implementation pending.
+    LLM calls are made only:
+    - At day start (initial priorities for all players)
+    - For top K players each turn (to get actual priority)
+    - Players can also set next_priority when they speak (no extra call)
     """
+
+    # Tunable parameters (could be moved to config if needed)
+    TOP_K = 3  # Number of top players to query each turn
+    VOTE_BOOST = 2.0  # Boost per vote received
+    MENTION_BOOST = 1.5  # Boost when mentioned
+    SILENCE_PRESSURE = 0.5  # Boost per turn since last spoke
+
+    def __init__(self, config: "TurnOrderConfig"):
+        super().__init__(config)
+        # Base priorities from LLM queries (name -> priority 0-10)
+        self._base_priorities: dict[str, float] = {}
+        # Attention boosts (reset when player speaks)
+        self._vote_boosts: dict[str, float] = {}
+        self._mention_boosts: dict[str, float] = {}
+        # Track turns since each player spoke
+        self._turns_since_spoke: dict[str, int] = {}
+        # Track votes from last turn to detect changes
+        self._last_votes: dict[str, str] = {}
+        # Whether we've initialized this day
+        self._initialized: bool = False
+
+    @property
+    def needs_structured_output(self) -> bool:
+        """Heuristic strategy uses next_priority from responses."""
+        return True
+
+    def on_day_start(self, state: "GameState") -> None:
+        """Reset state for new day."""
+        self._base_priorities.clear()
+        self._vote_boosts.clear()
+        self._mention_boosts.clear()
+        self._turns_since_spoke.clear()
+        self._last_votes.clear()
+        self._initialized = False
+
+    def on_player_spoke(
+        self,
+        speaker: str,
+        message: str,
+        next_priority: Optional[float],
+        state: "GameState",
+    ) -> None:
+        """Update state after a player speaks.
+
+        - Updates speaker's base priority from next_priority
+        - Resets speaker's boosts (they addressed the attention)
+        - Resets speaker's turns_since_spoke
+        - Detects mentions and adds boosts to mentioned players
+        """
+        # Update speaker's base priority if provided
+        if next_priority is not None:
+            self._base_priorities[speaker] = max(0, min(10, next_priority))
+
+        # Speaker addressed attention - reset their boosts
+        self._vote_boosts[speaker] = 0.0
+        self._mention_boosts[speaker] = 0.0
+        self._turns_since_spoke[speaker] = 0
+
+        # Detect mentions of other players
+        alive_names = state.get_alive_player_names()
+        for name in alive_names:
+            if name != speaker and self._is_mentioned(name, message):
+                self._mention_boosts[name] = self._mention_boosts.get(name, 0.0) + self.MENTION_BOOST
+
+    def _is_mentioned(self, player_name: str, message: str) -> bool:
+        """Check if a player is mentioned in a message."""
+        pattern = rf'\b{re.escape(player_name)}\b'
+        return bool(re.search(pattern, message, re.IGNORECASE))
+
+    def _calculate_attention_score(self, name: str, state: "GameState") -> float:
+        """Calculate attention score for a player."""
+        base = self._base_priorities.get(name, 5.0)
+
+        # Vote boost: count current votes against this player
+        votes_received = sum(1 for target in state.votes.values() if target == name)
+        vote_boost = votes_received * self.VOTE_BOOST
+
+        mention_boost = self._mention_boosts.get(name, 0.0)
+
+        turns_silent = self._turns_since_spoke.get(name, 0)
+        silence_pressure = turns_silent * self.SILENCE_PRESSURE
+
+        return base + vote_boost + mention_boost + silence_pressure
 
     async def select_next_speaker(
         self,
@@ -216,9 +463,107 @@ class HeuristicStrategy(PriorityStrategy):
         players: dict[str, "Player"],
         alive_players: list["PlayerState"],
     ) -> Optional["PlayerState"]:
-        raise NotImplementedError(
-            "HeuristicStrategy is not yet implemented. Use 'llm' strategy for now."
-        )
+        """Select next speaker using attention scores and top-K queries.
+
+        1. Initialize base priorities on first call (queries all players)
+        2. Calculate attention scores for all players
+        3. Query top K players for actual priority
+        4. Apply activity modifier and select highest
+        """
+        # Decay activity scores
+        self._decay_activity_scores(alive_players)
+
+        # Increment turns_since_spoke for all alive players
+        for p in alive_players:
+            self._turns_since_spoke[p.name] = self._turns_since_spoke.get(p.name, 0) + 1
+
+        # Initialize on first call of day
+        if not self._initialized:
+            await self._initialize_priorities(context, state, players, alive_players)
+            self._initialized = True
+
+        # Calculate attention scores
+        attention_scores: dict[str, float] = {}
+        for p in alive_players:
+            attention_scores[p.name] = self._calculate_attention_score(p.name, state)
+
+        # Get top K players by attention score
+        sorted_players = sorted(attention_scores.keys(), key=lambda n: attention_scores[n], reverse=True)
+        top_k_names = sorted_players[:self.TOP_K]
+
+        # Query top K for actual priorities
+        queried_priorities = await self._query_priorities(context, state, players, top_k_names)
+
+        # Calculate effective priorities with activity modifier
+        priorities: dict[str, float] = {}
+        for player_state in alive_players:
+            name = player_state.name
+            if name in queried_priorities:
+                # Use queried priority for top K
+                raw_priority = queried_priorities[name]
+            else:
+                # Use attention score as proxy for others (won't win anyway)
+                raw_priority = attention_scores[name]
+
+            effective = self._apply_activity_modifier(
+                raw_priority,
+                player_state.activity_score,
+                len(alive_players),
+            )
+            priorities[name] = effective
+
+        # Select highest priority
+        if not priorities or all(p == 0 for p in priorities.values()):
+            return None
+
+        speaker_name = max(priorities, key=lambda n: priorities[n])
+        speaker = state.get_player(speaker_name)
+
+        # Update activity score
+        self._update_speaker_activity(speaker)
+
+        return speaker
+
+    async def _initialize_priorities(
+        self,
+        context: "GameContext",
+        state: "GameState",
+        players: dict[str, "Player"],
+        alive_players: list["PlayerState"],
+    ) -> None:
+        """Query all players for initial base priorities."""
+        async def get_priority(player_state: "PlayerState") -> tuple[str, float]:
+            player = players[player_state.name]
+            raw = await player.get_speaking_priority(context, state)
+            return player_state.name, max(0, min(10, raw))
+
+        priority_tasks = [get_priority(p) for p in alive_players]
+        results = await asyncio.gather(*priority_tasks)
+
+        for name, priority in results:
+            self._base_priorities[name] = priority
+            self._turns_since_spoke[name] = 0
+
+    async def _query_priorities(
+        self,
+        context: "GameContext",
+        state: "GameState",
+        players: dict[str, "Player"],
+        names: list[str],
+    ) -> dict[str, float]:
+        """Query specific players for their priorities."""
+        if not names:
+            return {}
+
+        async def get_priority(name: str) -> tuple[str, float]:
+            player = players[name]
+            raw = await player.get_speaking_priority(context, state)
+            return name, max(0, min(10, raw))
+
+        priority_tasks = [get_priority(name) for name in names]
+        results = await asyncio.gather(*priority_tasks)
+
+        return {name: priority for name, priority in results}
 
 
 # Strategy registry

@@ -18,6 +18,7 @@ class DayResponse:
 
     message: str
     vote: Optional[str] = None  # Player name or "no_lynch"
+    next_priority: Optional[float] = None  # Priority for next turn (0-10), used by some strategies
 
 
 @dataclass
@@ -74,7 +75,10 @@ class Player(ABC):
 
     @abstractmethod
     async def get_day_response(
-        self, context: "GameContext", state: "GameState"
+        self,
+        context: "GameContext",
+        state: "GameState",
+        use_structured_output: bool = False,
     ) -> DayResponse:
         """
         Get the player's response during the day phase.
@@ -82,9 +86,11 @@ class Player(ABC):
         Args:
             context: Game context with player-specific view.
             state: Current game state.
+            use_structured_output: If True, use structured output to get next_priority
+                                   piggybacked on the response (reduces API calls).
 
         Returns:
-            DayResponse with message and optional vote.
+            DayResponse with message, optional vote, and optional next_priority.
         """
         pass
 

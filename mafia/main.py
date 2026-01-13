@@ -239,6 +239,7 @@ class GameRunner:
                     reveal_on_death=self.config.reveal_on_death,
                     open_setup=self.config.open_setup,
                     role_counts=self.config.role_counts,
+                    priority_strategy=self.config.turn_order.strategy,
                 )
                 players.append(player)
 
