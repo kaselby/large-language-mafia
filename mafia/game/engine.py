@@ -14,6 +14,7 @@ from .actions import (
     resolve_night_actions,
 )
 from .context import GameContext
+from .priority import PriorityStrategy, create_priority_strategy
 from .roles import Role, RoleConfig
 from .state import GameState, Message, Phase, PlayerState
 
@@ -54,6 +55,9 @@ class GameEngine:
         self.context: GameContext = GameContext()
         self.players: dict[str, "Player"] = {}  # name -> Player instance
         self._game_id: Optional[str] = None
+        self._priority_strategy: PriorityStrategy = create_priority_strategy(
+            config.turn_order.strategy, config.turn_order
+        )
 
     def log(self, message: str) -> None:
         """Log a message to the output callback."""
@@ -268,8 +272,7 @@ class GameEngine:
             player_instance = self.players[speaker.name]
             response = await player_instance.get_day_response(self.context, self.state)
 
-            # Update activity score
-            self._update_activity_scores(speaker)
+            # Note: Activity score is updated by the priority strategy in _select_next_speaker
 
             # Add message to context and history
             self.context.add_day(f"[{speaker.name}]: {response.message}")
@@ -573,62 +576,13 @@ class GameEngine:
         self, alive_players: list[PlayerState]
     ) -> Optional[PlayerState]:
         """
-        Select the next speaker using the activity-weighted priority system.
+        Select the next speaker using the configured priority strategy.
 
         Returns None if all players pass (submit priority 0).
         """
-        # Decay all activity scores
-        decay = self.config.turn_order.decay
-        for player in alive_players:
-            player.activity_score *= decay
-
-        # Collect priority bids from all players simultaneously
-        import asyncio
-
-        async def get_priority(player: PlayerState) -> tuple[str, float]:
-            player_instance = self.players[player.name]
-            raw = await player_instance.get_speaking_priority(self.context, self.state)
-            return player.name, max(0, min(10, raw))
-
-        priority_tasks = [get_priority(p) for p in alive_players]
-        raw_priorities = await asyncio.gather(*priority_tasks)
-
-        # Calculate effective priorities with activity modifiers
-        priorities: dict[str, float] = {}
-        target_score = 1.0 / (1 - decay ** len(alive_players))
-
-        for player_name, raw_priority in raw_priorities:
-            if raw_priority == 0:
-                priorities[player_name] = 0
-                continue
-
-            player = self.state.get_player(player_name)
-            raw_modifier = 1 + (target_score - player.activity_score) * self.config.turn_order.rebalance_factor
-            modifier = max(
-                self.config.turn_order.min_modifier,
-                min(self.config.turn_order.max_modifier, raw_modifier),
-            )
-
-            # Add noise for tie-breaking
-            noise = random.uniform(0, self.config.turn_order.noise)
-            effective_priority = raw_priority * modifier + noise
-            priorities[player_name] = effective_priority
-
-        # Find highest priority
-        if not priorities or all(p == 0 for p in priorities.values()):
-            return None
-
-        max_priority = max(priorities.values())
-        if max_priority == 0:
-            return None
-
-        # Select the player with highest effective priority
-        speaker_name = max(priorities, key=lambda n: priorities[n])
-        return self.state.get_player(speaker_name)
-
-    def _update_activity_scores(self, speaker: PlayerState) -> None:
-        """Update activity score after a player speaks."""
-        speaker.activity_score += 1.0
+        return await self._priority_strategy.select_next_speaker(
+            self.context, self.state, self.players, alive_players
+        )
 
     async def _maybe_pause(self) -> bool:
         """

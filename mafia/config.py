@@ -12,6 +12,10 @@ import yaml
 class TurnOrderConfig:
     """Configuration for the activity-weighted priority turn system."""
 
+    # Strategy: "llm" (query all players every turn), "trigger" (event-based updates),
+    # "heuristic" (purely deterministic, no LLM calls)
+    strategy: str = "llm"
+
     decay: float = 0.8  # Activity score decay per turn
     rebalance_factor: float = 0.4  # Strength of activity-based modifier
     noise: float = 1.0  # Random factor to break ties
@@ -149,6 +153,7 @@ class GameConfig:
         # Build turn order config
         turn_order_data = data.get("turn_order", {})
         turn_order = TurnOrderConfig(
+            strategy=turn_order_data.get("strategy", "llm"),
             decay=turn_order_data.get("decay", 0.8),
             rebalance_factor=turn_order_data.get("rebalance_factor", 0.4),
             noise=turn_order_data.get("noise", 1.0),
@@ -210,6 +215,7 @@ class GameConfig:
             "output_dir": self.output_dir,
             "laminar_tracing": self.laminar_tracing,
             "turn_order": {
+                "strategy": self.turn_order.strategy,
                 "decay": self.turn_order.decay,
                 "rebalance_factor": self.turn_order.rebalance_factor,
                 "noise": self.turn_order.noise,
