@@ -14,6 +14,8 @@ from dotenv import load_dotenv
 # Load .env file from current directory or parents
 load_dotenv()
 
+from lmnr import observe
+
 from .config import GameConfig
 from .game.engine import GameEngine
 from .game.state import GameState, Phase
@@ -212,6 +214,7 @@ class GameRunner:
         if message.strip():
             self.app.call_from_thread(self.app.log_message, message)
 
+    @observe(name="mafia_game")
     async def run(self, resume_path: Optional[Path] = None) -> str:
         """Run the game."""
         if not self.config.openrouter_api_key:
