@@ -23,11 +23,37 @@ if TYPE_CHECKING:
     from ..config import TurnOrderConfig
 
 
+class PriorityResult:
+    """Result of a speaker selection with debug info."""
+
+    def __init__(
+        self,
+        name: str,
+        raw_priority: float,
+        effective_priority: float,
+        is_selected: bool = False,
+        was_queried: bool = False,
+        annotations: list[str] | None = None,
+    ):
+        self.name = name
+        self.raw_priority = raw_priority
+        self.effective_priority = effective_priority
+        self.is_selected = is_selected
+        self.was_queried = was_queried
+        self.annotations = annotations or []
+
+
 class PriorityStrategy(ABC):
     """Abstract base class for speaker selection strategies."""
 
     def __init__(self, config: "TurnOrderConfig"):
         self.config = config
+        # Store last selection results for debug UI
+        self._last_priorities: list[PriorityResult] = []
+
+    def get_last_priorities(self) -> list["PriorityResult"]:
+        """Get priority info from the last speaker selection (for debug UI)."""
+        return self._last_priorities
 
     @abstractmethod
     async def select_next_speaker(
@@ -146,11 +172,12 @@ class LLMPriorityStrategy(PriorityStrategy):
             return player_state.name, max(0, min(10, raw))
 
         priority_tasks = [get_priority(p) for p in alive_players]
-        raw_priorities = await asyncio.gather(*priority_tasks)
+        raw_priorities_list = await asyncio.gather(*priority_tasks)
+        raw_priorities = dict(raw_priorities_list)
 
         # Calculate effective priorities
         priorities: dict[str, float] = {}
-        for player_name, raw_priority in raw_priorities:
+        for player_name, raw_priority in raw_priorities.items():
             player_state = state.get_player(player_name)
             effective = self._apply_activity_modifier(
                 raw_priority,
@@ -161,10 +188,23 @@ class LLMPriorityStrategy(PriorityStrategy):
 
         # Select highest priority
         if not priorities or all(p == 0 for p in priorities.values()):
+            self._last_priorities = []
             return None
 
         speaker_name = max(priorities, key=lambda n: priorities[n])
         speaker = state.get_player(speaker_name)
+
+        # Store priority results for debug UI
+        self._last_priorities = [
+            PriorityResult(
+                name=name,
+                raw_priority=raw_priorities[name],
+                effective_priority=priorities[name],
+                is_selected=(name == speaker_name),
+                was_queried=True,  # LLM strategy always queries everyone
+            )
+            for name in priorities
+        ]
 
         # Update activity score
         self._update_speaker_activity(speaker)
@@ -195,6 +235,8 @@ class TriggerBasedStrategy(PriorityStrategy):
         self._turns_since_spoke: dict[str, int] = {}
         # Whether we've initialized priorities this day
         self._initialized: bool = False
+        # Track who was queried in the current selection (for debug UI)
+        self._queried_this_turn: set[str] = set()
 
     @property
     def needs_structured_output(self) -> bool:
@@ -208,6 +250,7 @@ class TriggerBasedStrategy(PriorityStrategy):
         self._last_votes.clear()
         self._turns_since_spoke.clear()
         self._initialized = False
+        self._queried_this_turn.clear()
 
     def on_player_spoke(
         self,
@@ -267,6 +310,9 @@ class TriggerBasedStrategy(PriorityStrategy):
         On subsequent calls, only re-queries players with pending triggers
         or those who have been silent for REFRESH_INTERVAL turns.
         """
+        # Clear queried tracking for this turn
+        self._queried_this_turn.clear()
+
         # Decay activity scores
         self._decay_activity_scores(alive_players)
 
@@ -287,6 +333,9 @@ class TriggerBasedStrategy(PriorityStrategy):
             # Re-query players with pending triggers
             await self._requery_triggered_players(context, state, players, alive_names)
 
+        # Track who was queried this turn
+        queried_this_turn = set(self._queried_this_turn) if hasattr(self, '_queried_this_turn') else set()
+
         # Calculate effective priorities with activity modifier
         priorities: dict[str, float] = {}
         for player_state in alive_players:
@@ -301,10 +350,23 @@ class TriggerBasedStrategy(PriorityStrategy):
 
         # Select highest priority
         if not priorities or all(p == 0 for p in priorities.values()):
+            self._last_priorities = []
             return None
 
         speaker_name = max(priorities, key=lambda n: priorities[n])
         speaker = state.get_player(speaker_name)
+
+        # Store priority results for debug UI
+        self._last_priorities = [
+            PriorityResult(
+                name=name,
+                raw_priority=self._priorities.get(name, 5.0),
+                effective_priority=priorities[name],
+                is_selected=(name == speaker_name),
+                was_queried=(name in queried_this_turn),
+            )
+            for name in priorities
+        ]
 
         # Update activity score
         self._update_speaker_activity(speaker)
@@ -329,6 +391,7 @@ class TriggerBasedStrategy(PriorityStrategy):
 
         for name, priority in results:
             self._priorities[name] = priority
+            self._queried_this_turn.add(name)
 
     async def _requery_triggered_players(
         self,
@@ -355,6 +418,7 @@ class TriggerBasedStrategy(PriorityStrategy):
 
         for name, priority in results:
             self._priorities[name] = priority
+            self._queried_this_turn.add(name)
 
 
 class HeuristicStrategy(PriorityStrategy):
@@ -514,10 +578,24 @@ class HeuristicStrategy(PriorityStrategy):
 
         # Select highest priority
         if not priorities or all(p == 0 for p in priorities.values()):
+            self._last_priorities = []
             return None
 
         speaker_name = max(priorities, key=lambda n: priorities[n])
         speaker = state.get_player(speaker_name)
+
+        # Store priority results for debug UI
+        self._last_priorities = [
+            PriorityResult(
+                name=name,
+                raw_priority=queried_priorities.get(name, attention_scores[name]),
+                effective_priority=priorities[name],
+                is_selected=(name == speaker_name),
+                was_queried=(name in queried_priorities),
+                annotations=[f"attn:{attention_scores[name]:.1f}"] if name not in queried_priorities else [],
+            )
+            for name in priorities
+        ]
 
         # Update activity score
         self._update_speaker_activity(speaker)

@@ -87,6 +87,29 @@ class GameRunner:
         """Return whether the UI should show hidden information (roles, mafia chat, debug)."""
         return self.config.ui_mode in ("observer", "debug")
 
+    def _on_priority_update(self, priorities: list) -> None:
+        """Handle priority update from engine (for debug UI)."""
+        if not self.app or self.config.ui_mode != "debug":
+            return
+
+        # Import here to avoid circular imports
+        from .ui.app import PriorityInfo
+
+        # Convert PriorityResult to PriorityInfo for the UI
+        priority_infos = [
+            PriorityInfo(
+                name=p.name,
+                raw_priority=p.raw_priority,
+                effective_priority=p.effective_priority,
+                is_selected=p.is_selected,
+                was_queried=p.was_queried,
+                annotations=p.annotations,
+            )
+            for p in priorities
+        ]
+
+        self.app.call_from_thread(self.app.update_priorities, priority_infos)
+
     def _on_pause(self) -> bool:
         """
         Handle an interactive pause in TUI mode.
@@ -244,7 +267,12 @@ class GameRunner:
                 players.append(player)
 
             # Create engine with our message handler
-            self.engine = GameEngine(self.config, on_message=self._on_message, on_pause=self._on_pause)
+            self.engine = GameEngine(
+                self.config,
+                on_message=self._on_message,
+                on_pause=self._on_pause,
+                on_priority_update=self._on_priority_update,
+            )
 
             is_resuming = resume_path and resume_path.exists()
 
@@ -409,7 +437,7 @@ class MafiaGameApp(MafiaApp):
         output_dir: Optional[Path] = None,
         resume_path: Optional[Path] = None,
     ):
-        super().__init__(show_models=config.show_models)
+        super().__init__(ui_mode=config.ui_mode, show_models=config.show_models)
         self.config = config
         self.output_dir = output_dir
         self.resume_path = resume_path

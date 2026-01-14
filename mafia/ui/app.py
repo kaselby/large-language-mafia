@@ -15,6 +15,26 @@ from ..game.state import GameState, Phase
 from ..llm.pricing import format_cost
 
 
+# Priority data structure for UI updates
+class PriorityInfo:
+    """Priority information for a single player."""
+    def __init__(
+        self,
+        name: str,
+        raw_priority: float,
+        effective_priority: float,
+        is_selected: bool = False,
+        was_queried: bool = False,
+        annotations: list[str] | None = None,
+    ):
+        self.name = name
+        self.raw_priority = raw_priority
+        self.effective_priority = effective_priority
+        self.is_selected = is_selected
+        self.was_queried = was_queried
+        self.annotations = annotations or []  # e.g., ["+2 votes", "queried"]
+
+
 class CostTracker(Static):
     """Widget showing running cost."""
 
@@ -62,7 +82,7 @@ class CostTracker(Static):
 
 
 class PlayerList(Static):
-    """Widget showing player status."""
+    """Widget showing player status with inline vote tracking."""
 
     def __init__(self, show_models: bool = False, **kwargs):
         super().__init__(**kwargs)
@@ -75,43 +95,64 @@ class PlayerList(Static):
         self.refresh()
 
     def render(self) -> Panel:
-        """Render the player list."""
+        """Render the player list with inline voters."""
         from ..llm.pricing import get_model_display_name
 
         if not self._game_state:
             return Panel("Waiting for game...", title="Players")
 
-        table = Table(show_header=False, box=None, padding=(0, 1))
-        table.add_column("Status", width=2)
-        table.add_column("Name")
-        if self._show_models:
-            table.add_column("Model", style="dim")
-        table.add_column("Votes", justify="right")
+        # Build voter lookup: target -> list of voters
+        voters_for: dict[str, list[str]] = {}
+        for voter, target in self._game_state.votes.items():
+            if target not in voters_for:
+                voters_for[target] = []
+            voters_for[target].append(voter)
 
         # Count votes
         vote_counts = self._game_state.count_votes()
 
-        for player in self._game_state.players:
+        # Build output as Text for flexible multi-line formatting
+        output = Text()
+
+        for i, player in enumerate(self._game_state.players):
+            if i > 0:
+                output.append("\n")
+
             # Status indicator
             if player.alive:
-                status = Text("●", style="green")
+                output.append("● ", style="green")
             else:
-                status = Text("○", style="dim red")
+                output.append("○ ", style="dim red")
 
-            # Name with vote target
-            name = Text(player.name)
-            if not player.alive:
-                name.stylize("dim strike")
+            # Player name
+            name_style = "dim strike" if not player.alive else ""
+            output.append(player.name, style=name_style)
 
-            # Vote count on this player
+            # Vote count (if any)
             votes = vote_counts.get(player.name, 0)
-            vote_str = str(votes) if votes > 0 else ""
+            if votes > 0:
+                output.append(f" ({votes})", style="yellow")
 
+            # Model name right-aligned (if enabled)
             if self._show_models:
                 model_name = get_model_display_name(player.model)
-                table.add_row(status, name, model_name, vote_str)
-            else:
-                table.add_row(status, name, vote_str)
+                # Calculate left part length: "● " (2) + name + " (N)" if votes
+                left_len = 2 + len(player.name) + (len(f" ({votes})") if votes > 0 else 0)
+                # Pad to align model names (assuming ~28 char usable width)
+                padding = max(1, 28 - left_len - len(model_name))
+                output.append(" " * padding + model_name, style="dim")
+
+            # Show voters on indented line below (only if has votes)
+            if player.name in voters_for and voters_for[player.name]:
+                voter_names = ", ".join(sorted(voters_for[player.name]))
+                output.append(f"\n  ← {voter_names}", style="dim")
+
+        # Also show no_lynch votes if any
+        if "no_lynch" in voters_for:
+            no_lynch_count = len(voters_for["no_lynch"])
+            voter_names = ", ".join(sorted(voters_for["no_lynch"]))
+            output.append(f"\n\n⊘ no_lynch ({no_lynch_count})", style="dim yellow")
+            output.append(f"\n  ← {voter_names}", style="dim")
 
         # Phase info
         phase_text = f"{self._game_state.phase.value.upper()} {self._game_state.day_number}"
@@ -122,38 +163,59 @@ class PlayerList(Static):
             majority = self._game_state.get_majority_threshold()
             subtitle = f"{alive} alive | {majority} to lynch"
 
-        return Panel(table, title=f"[bold]{phase_text}[/]", subtitle=subtitle)
+        return Panel(output, title=f"[bold]{phase_text}[/]", subtitle=subtitle)
 
 
-class VoteTable(Static):
-    """Widget showing current votes."""
+class PriorityPanel(Static):
+    """Debug panel showing speaking priorities (visible only in debug mode)."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self._votes: dict[str, str] = {}
-        self._is_day: bool = True
+        self._priorities: list[PriorityInfo] = []
 
-    def update_state(self, state: GameState) -> None:
-        """Update with new game state."""
-        self._votes = dict(state.votes)  # Snapshot to avoid timing issues
-        self._is_day = state.phase == Phase.DAY
+    def update_priorities(self, priorities: list[PriorityInfo]) -> None:
+        """Update with new priority data."""
+        self._priorities = priorities
         self.refresh()
 
     def render(self) -> Panel:
-        """Render the vote table."""
-        if not self._votes:
-            return Panel("No votes yet", title="Votes")
+        """Render the priority debug panel."""
+        if not self._priorities:
+            return Panel("No priority data", title="Priorities")
 
-        table = Table(show_header=False, box=None, padding=(0, 1))
-        table.add_column("Voter")
-        table.add_column("", width=3, justify="center")
-        table.add_column("Target")
+        output = Text()
+        # Sort by effective priority descending
+        sorted_priorities = sorted(
+            self._priorities, key=lambda x: -x.effective_priority
+        )
 
-        for voter, target in sorted(self._votes.items()):
-            table.add_row(voter, "→", target)
+        for i, p in enumerate(sorted_priorities):
+            if i > 0:
+                output.append("\n")
 
-        title = "Votes" if self._is_day else "Final Votes"
-        return Panel(table, title=title)
+            # Selection indicator
+            if p.is_selected:
+                output.append("> ", style="bold green")
+            else:
+                output.append("  ")
+
+            # Player name (fixed width for alignment)
+            output.append(f"{p.name:<10}")
+
+            # Raw -> Effective priority
+            output.append(f" {p.raw_priority:>4.1f}", style="dim")
+            output.append(" → ")
+            output.append(f"{p.effective_priority:>4.1f}", style="bold")
+
+            # Query indicator
+            if p.was_queried:
+                output.append(" [Q]", style="cyan")
+
+            # Any annotations
+            if p.annotations:
+                output.append(f" ({', '.join(p.annotations)})", style="dim")
+
+        return Panel(output, title="Priorities")
 
 
 class MafiaApp(App):
@@ -172,7 +234,7 @@ class MafiaApp(App):
     #sidebar {
         width: 1fr;
         min-width: 24;
-        max-width: 32;
+        max-width: 36;
     }
 
     #game-log {
@@ -181,17 +243,16 @@ class MafiaApp(App):
     }
 
     #player-list {
-        height: auto;
-        max-height: 50%;
+        height: 2fr;
     }
 
-    #vote-table {
+    #priority-panel {
         height: 1fr;
+        max-height: 12;
     }
 
     #cost-tracker {
-        height: auto;
-        dock: bottom;
+        height: 8;
     }
 
     .phase-day {
@@ -213,7 +274,7 @@ class MafiaApp(App):
         Binding("end", "scroll_end", "End", show=False),
     ]
 
-    def __init__(self, show_models: bool = False, **kwargs):
+    def __init__(self, ui_mode: str = "observer", show_models: bool = False, **kwargs):
         super().__init__(**kwargs)
         self._game_state: GameState | None = None
         self._auto_scroll = True
@@ -221,6 +282,7 @@ class MafiaApp(App):
         self._pause_event = threading.Event()
         self._pause_event.set()  # Start unpaused
         self._quit_event = threading.Event()
+        self._ui_mode = ui_mode
         self._show_models = show_models
 
     def compose(self) -> ComposeResult:
@@ -231,7 +293,8 @@ class MafiaApp(App):
                 yield RichLog(id="game-log", highlight=True, markup=True, wrap=True)
             with Vertical(id="sidebar"):
                 yield PlayerList(id="player-list", show_models=self._show_models)
-                yield VoteTable(id="vote-table")
+                if self._ui_mode == "debug":
+                    yield PriorityPanel(id="priority-panel")
                 yield CostTracker(id="cost-tracker")
         yield Footer()
 
@@ -314,12 +377,20 @@ class MafiaApp(App):
 
         # Update sidebar widgets
         self.query_one("#player-list", PlayerList).update_state(state)
-        self.query_one("#vote-table", VoteTable).update_state(state)
 
         # Update subtitle
         phase = state.phase.value.upper()
         alive = len(state.get_alive_players())
         self.sub_title = f"{phase} {state.day_number} | {alive} alive"
+
+    def update_priorities(self, priorities: list[PriorityInfo]) -> None:
+        """Update the priority debug panel (only in debug mode)."""
+        if self._ui_mode != "debug":
+            return
+        try:
+            self.query_one("#priority-panel", PriorityPanel).update_priorities(priorities)
+        except Exception:
+            pass  # Panel not present
 
     def update_cost(
         self,

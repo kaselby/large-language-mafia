@@ -14,7 +14,7 @@ from .actions import (
     resolve_night_actions,
 )
 from .context import GameContext
-from .priority import PriorityStrategy, create_priority_strategy
+from .priority import PriorityResult, PriorityStrategy, create_priority_strategy
 from .roles import Role, RoleConfig
 from .state import GameState, Message, Phase, PlayerState
 
@@ -38,6 +38,7 @@ class GameEngine:
         config: GameConfig,
         on_message: Optional[Callable[[str], None]] = None,
         on_pause: Optional[Callable[[], bool]] = None,
+        on_priority_update: Optional[Callable[[list["PriorityResult"]], None]] = None,
     ):
         """
         Initialize the game engine.
@@ -47,10 +48,12 @@ class GameEngine:
             on_message: Callback for real-time message output.
             on_pause: Callback for interactive pause. Should return True to continue, False to quit.
                      If None and interactive=True, uses console input().
+            on_priority_update: Callback for priority debug info (called after speaker selection).
         """
         self.config = config
         self.on_message = on_message or (lambda x: None)
         self.on_pause = on_pause
+        self.on_priority_update = on_priority_update
         self.state: Optional[GameState] = None
         self.context: GameContext = GameContext()
         self.players: dict[str, "Player"] = {}  # name -> Player instance
@@ -595,9 +598,16 @@ class GameEngine:
 
         Returns None if all players pass (submit priority 0).
         """
-        return await self._priority_strategy.select_next_speaker(
+        speaker = await self._priority_strategy.select_next_speaker(
             self.context, self.state, self.players, alive_players
         )
+
+        # Notify priority update callback (for debug UI)
+        if self.on_priority_update:
+            priorities = self._priority_strategy.get_last_priorities()
+            self.on_priority_update(priorities)
+
+        return speaker
 
     async def _maybe_pause(self) -> bool:
         """
