@@ -169,6 +169,37 @@ To vote for no kill: **NOKILL**
 
 Chat ends when majority is reached. Keep your message brief."""
 
+# --- Priority mention filter (behind-the-scenes, not player-visible) ---
+
+MENTION_FILTER_PROMPT = """This is a behind-the-scenes system call for an LLM mafia game simulation.
+
+## Context
+Multiple LLMs are playing a game of forum mafia against each other. 
+During the day phase, players take turns speaking based on a priority system - each player has a speaking priority (0-10) that determines when they get to talk. 
+When a player is mentioned, voted, or called out, they may want to respond, so we give them an opportunity to update their priority.
+To avoid needing to ping each player every turn for a priority update, we need to narrow down a list of the players who most need to a respond to a given message.
+
+## Your Task
+Identify which players (up to {max_pings}) should be prompted to update their speaking priority.
+
+Consider who is being:
+- Directly accused or defended
+- Asked a question or called out to respond
+- Made the subject of significant analysis or suspicion
+
+Do NOT include players who are merely referenced in passing (e.g., "as Alice said earlier..." or vote count summaries). 
+
+**Voted players will be pinged automatically** - you don't need to include them.
+
+## Message
+{message}
+
+## Mentioned Players
+{mentions_list}
+
+## Response Format
+Return ONLY a comma-separated list of up to {max_pings} player names from the list above, or "none" if no one needs to be pinged. Do not include any other text."""
+
 
 def get_system_prompt(
     player_name: str,
@@ -281,4 +312,29 @@ def get_mafia_chat_prompt(
     return MAFIA_CHAT_PROMPT.format(
         town_players=", ".join(town_players),
         godfather=godfather,
+    )
+
+
+def get_mention_filter_prompt(
+    message: str,
+    mentions: list[str],
+    max_pings: int,
+) -> str:
+    """Get the prompt for filtering mentioned players.
+
+    This is a behind-the-scenes call to decide which mentioned players
+    should be prompted to update their speaking priority.
+
+    Args:
+        message: The message that contained the mentions.
+        mentions: List of player names that were mentioned.
+        max_pings: Maximum number of players to return.
+
+    Returns:
+        The formatted filter prompt.
+    """
+    return MENTION_FILTER_PROMPT.format(
+        message=message,
+        mentions_list=", ".join(sorted(mentions)),
+        max_pings=max_pings,
     )

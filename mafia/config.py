@@ -25,6 +25,15 @@ class TurnOrderConfig:
     # Trigger strategy: re-query after N turns of silence
     refresh_interval: int = 5
 
+    # Trigger strategy: max mentions to ping without filtering
+    # If a message mentions more than this many players, filter down to K.
+    # Set to 0 to disable mention pings entirely.
+    max_mention_pings: int = 3
+
+    # Whether to use LLM to filter mentions (True) or randomly select (False)
+    # LLM filtering is smarter but adds latency
+    use_llm_mention_filter: bool = True
+
 
 @dataclass
 class GameConfig:
@@ -162,6 +171,9 @@ class GameConfig:
             noise=turn_order_data.get("noise", 1.0),
             min_modifier=turn_order_data.get("min_modifier", 0.2),
             max_modifier=turn_order_data.get("max_modifier", 2.0),
+            refresh_interval=turn_order_data.get("refresh_interval", 5),
+            max_mention_pings=turn_order_data.get("max_mention_pings", 3),
+            use_llm_mention_filter=turn_order_data.get("use_llm_mention_filter", True),
         )
 
         # Get models list
@@ -222,6 +234,9 @@ class GameConfig:
                 "decay": self.turn_order.decay,
                 "rebalance_factor": self.turn_order.rebalance_factor,
                 "noise": self.turn_order.noise,
+                "refresh_interval": self.turn_order.refresh_interval,
+                "max_mention_pings": self.turn_order.max_mention_pings,
+                "use_llm_mention_filter": self.turn_order.use_llm_mention_filter,
             },
         }
 

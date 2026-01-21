@@ -16,6 +16,8 @@ import asyncio
 import random
 import re
 
+from ..prompts import get_mention_filter_prompt
+
 if TYPE_CHECKING:
     from .context import GameContext
     from .state import GameState, PlayerState
@@ -227,8 +229,12 @@ class TriggerBasedStrategy(PriorityStrategy):
         super().__init__(config)
         # Persistent priorities per player (name -> priority 0-10)
         self._priorities: dict[str, float] = {}
-        # Players that need to be re-queried before next selection
+        # Players that need to be re-queried before next selection (votes, refresh)
         self._pending_requery: set[str] = set()
+        # Players mentioned in last message (need filtering before requery)
+        self._pending_mentions: set[str] = set()
+        # Last message text (for LLM filtering of mentions)
+        self._last_message: str = ""
         # Track votes from last turn to detect new votes
         self._last_votes: dict[str, str] = {}
         # Track turns since each player spoke (for refresh interval)
@@ -247,6 +253,8 @@ class TriggerBasedStrategy(PriorityStrategy):
         """Reset state for new day - priorities will be queried on first selection."""
         self._priorities.clear()
         self._pending_requery.clear()
+        self._pending_mentions.clear()
+        self._last_message = ""
         self._last_votes.clear()
         self._turns_since_spoke.clear()
         self._initialized = False
@@ -263,8 +271,8 @@ class TriggerBasedStrategy(PriorityStrategy):
 
         - Updates speaker's priority from next_priority (if provided)
         - Resets speaker's silence counter
-        - Detects mentions of other players -> queues them for re-query
-        - Detects new votes -> queues vote targets for re-query
+        - Detects mentions of other players -> stores for filtered re-query
+        - Detects new votes -> queues vote targets for re-query (always)
         """
         # Update speaker's priority if they provided one
         if next_priority is not None:
@@ -273,13 +281,18 @@ class TriggerBasedStrategy(PriorityStrategy):
         # Reset speaker's silence counter
         self._turns_since_spoke[speaker] = 0
 
+        # Store message for potential LLM filtering
+        self._last_message = message
+
         # Detect mentions of other players in the message
+        # These go to _pending_mentions for filtering, not directly to requery
         alive_names = state.get_alive_player_names()
+        self._pending_mentions.clear()  # Clear previous mentions
         for name in alive_names:
             if name != speaker and self._is_mentioned(name, message):
-                self._pending_requery.add(name)
+                self._pending_mentions.add(name)
 
-        # Detect new votes - queue vote targets for re-query
+        # Detect new votes - queue vote targets for re-query (always, no filtering)
         current_votes = dict(state.votes)
         for voter, target in current_votes.items():
             if voter == speaker:
@@ -287,6 +300,8 @@ class TriggerBasedStrategy(PriorityStrategy):
                 old_target = self._last_votes.get(voter)
                 if target != old_target and target in alive_names:
                     self._pending_requery.add(target)
+                    # Remove from mentions since we're already pinging them
+                    self._pending_mentions.discard(target)
 
         # Update vote tracking
         self._last_votes = current_votes
@@ -296,6 +311,85 @@ class TriggerBasedStrategy(PriorityStrategy):
         # Word boundary match for the player name (case-insensitive)
         pattern = rf'\b{re.escape(player_name)}\b'
         return bool(re.search(pattern, message, re.IGNORECASE))
+
+    async def _filter_mentions(
+        self,
+        message: str,
+        mentions: set[str],
+        players: dict[str, "Player"],
+        max_pings: int,
+    ) -> set[str]:
+        """Filter mentions down to the most relevant K players using an LLM call.
+
+        This is a behind-the-scenes call to decide which mentioned players should
+        be prompted to update their speaking priority based on the message content.
+
+        Args:
+            message: The message that contained the mentions.
+            mentions: Set of player names that were mentioned.
+            players: Dict of player instances (to access LLM provider).
+            max_pings: Maximum number of players to return.
+
+        Returns:
+            Set of up to max_pings player names that are most relevant to ping.
+        """
+        if not mentions or max_pings <= 0:
+            return set()
+
+        # If mentions <= max_pings, no need to filter
+        if len(mentions) <= max_pings:
+            return mentions
+
+        # Get an LLM provider from one of the players
+        # (All LLMPlayers share compatible providers)
+        llm_player = None
+        for player in players.values():
+            if hasattr(player, "llm") and hasattr(player, "model"):
+                llm_player = player
+                break
+
+        if llm_player is None:
+            # Fallback: just take the first max_pings mentions
+            return set(list(mentions)[:max_pings])
+
+        # Build the filter prompt
+        prompt = get_mention_filter_prompt(
+            message=message,
+            mentions=list(mentions),
+            max_pings=max_pings,
+        )
+
+        try:
+            response = await llm_player.llm.complete(
+                messages=[{"role": "user", "content": prompt}],
+                model=llm_player.model,
+                temperature=0.3,  # Low temp for consistent filtering
+                max_tokens=100,
+            )
+
+            # Parse the response
+            content = response.content.strip().lower()
+            if content == "none" or not content:
+                return set()
+
+            # Build lookup map for case-insensitive matching
+            mentions_lower = {name.lower(): name for name in mentions}
+
+            # Parse comma-separated names from response
+            result = set()
+            for part in content.split(","):
+                parsed_name = part.strip()
+                # Match against known mentions (case-insensitive, exact match)
+                if parsed_name in mentions_lower:
+                    result.add(mentions_lower[parsed_name])
+                    if len(result) >= max_pings:
+                        break
+
+            return result
+
+        except Exception:
+            # On error, fallback to first max_pings mentions
+            return set(list(mentions)[:max_pings])
 
     async def select_next_speaker(
         self,
@@ -329,6 +423,29 @@ class TriggerBasedStrategy(PriorityStrategy):
                 if self._turns_since_spoke[name] >= self.config.refresh_interval:
                     self._pending_requery.add(name)
                     self._turns_since_spoke[name] = 0  # Reset after queuing
+
+            # Filter pending mentions before adding to requery
+            if self._pending_mentions and self.config.max_mention_pings > 0:
+                alive_mentions = self._pending_mentions & alive_names
+                if len(alive_mentions) <= self.config.max_mention_pings:
+                    # Few enough mentions - ping all
+                    filtered_mentions = alive_mentions
+                elif self.config.use_llm_mention_filter:
+                    # Too many mentions - use LLM to filter
+                    filtered_mentions = await self._filter_mentions(
+                        message=self._last_message,
+                        mentions=alive_mentions,
+                        players=players,
+                        max_pings=self.config.max_mention_pings,
+                    )
+                else:
+                    # Too many mentions - randomly select
+                    filtered_mentions = set(random.sample(
+                        list(alive_mentions),
+                        self.config.max_mention_pings,
+                    ))
+                self._pending_requery.update(filtered_mentions)
+                self._pending_mentions.clear()
 
             # Re-query players with pending triggers
             await self._requery_triggered_players(context, state, players, alive_names)
